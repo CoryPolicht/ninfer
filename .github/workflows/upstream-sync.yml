@@ -1,0 +1,101 @@
+name: Upstream sync
+
+# Opens (or refreshes) a PR that merges Neroued/ninfer `master` into this
+# fork's `master`. A real merge commit is used so upstream history is kept and
+# the next sync has a correct merge base.
+#
+# Needs a repo secret UPSTREAM_SYNC_TOKEN (fine-grained PAT on this repo:
+# Contents RW, Pull requests RW, Workflows RW). GITHUB_TOKEN is the fallback,
+# but it cannot push upstream changes to .github/workflows and PRs it opens do
+# not trigger other workflows.
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/Neroued/ninfer.git
+  UPSTREAM_BRANCH: master
+  BASE_BRANCH: master
+  SYNC_BRANCH: upstream-sync/master
+
+jobs:
+  sync:
+    if: github.repository != 'Neroued/ninfer'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+
+      - name: Check for new upstream commits
+        id: check
+        run: |
+          if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" "origin/$BASE_BRANCH"; then
+            echo "Fork already contains upstream/$UPSTREAM_BRANCH."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # An existing sync branch that already contains the latest upstream
+          # needs no rebuild (keeps any fixups pushed to it).
+          if git ls-remote --exit-code --heads origin "$SYNC_BRANCH" >/dev/null 2>&1; then
+            git fetch --no-tags origin "$SYNC_BRANCH"
+            if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" "origin/$SYNC_BRANCH"; then
+              echo "Sync branch is already current."
+              echo "needed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "needed=true" >> "$GITHUB_OUTPUT"
+          echo "count=$(git rev-list --count "origin/$BASE_BRANCH..upstream/$UPSTREAM_BRANCH")" >> "$GITHUB_OUTPUT"
+
+      - name: Merge upstream into sync branch
+        if: steps.check.outputs.needed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$SYNC_BRANCH" "origin/$BASE_BRANCH"
+          if ! git merge --no-ff -m "Merge upstream Neroued/ninfer $UPSTREAM_BRANCH" "upstream/$UPSTREAM_BRANCH"; then
+            echo "::error::Merge conflict with upstream. Conflicting files:"
+            git diff --name-only --diff-filter=U
+            git merge --abort
+            exit 1
+          fi
+          git push --force-with-lease origin "$SYNC_BRANCH"
+
+      - name: Open or update PR
+        if: steps.check.outputs.needed == 'true'
+        env:
+          COUNT: ${{ steps.check.outputs.count }}
+        run: |
+          sha=$(git rev-parse --short "upstream/$UPSTREAM_BRANCH")
+          title="Sync upstream Neroued/ninfer $UPSTREAM_BRANCH ($COUNT commits, $sha)"
+          body=$(printf '%s\n\n%s\n\n```\n%s\n```\n' \
+            "Automated merge of \`Neroued/ninfer@$UPSTREAM_BRANCH\` ($sha) into \`$BASE_BRANCH\`." \
+            "Upstream commits (newest first, up to 50):" \
+            "$(git log --oneline -50 "origin/$BASE_BRANCH..upstream/$UPSTREAM_BRANCH")")
+          existing=$(gh pr list --head "$SYNC_BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --title "$title" --body "$body"
+          else
+            gh pr create --head "$SYNC_BRANCH" --base "$BASE_BRANCH" --title "$title" --body "$body"
+          fi
